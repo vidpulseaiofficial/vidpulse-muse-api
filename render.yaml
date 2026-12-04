@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: muse-local-test
+    runtime: python
+    plan: free
+    buildCommand: "echo stdlib-only-no-build"
+    startCommand: "python server.py"
+    healthCheckPath: /health
+    envVars:
+      - key: MUSE_API_KEY
+        generateValue: true
+      - key: PYTHON_VERSION
+        value: "3.12.3"
