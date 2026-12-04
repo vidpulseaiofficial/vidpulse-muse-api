@@ -8,6 +8,7 @@ API (same as VPS spec):
   POST /api/tasks                      {instruction} -> create pending task (chat UI)
   GET  /api/tasks                      -> all tasks (chat UI polling)
   GET  /api/muse/tasks/pending         -> pending tasks only (Muse poller, Bearer key)
+  GET  /api/muse/pending-count         -> {"pending": N} only, public (30s hook + keep-alive)
   POST /api/muse/tasks/<id>/result     {status, result} (Muse poller, Bearer key)
 
 API key: config.json -> {"api_key": "..."}  or env MUSE_API_KEY
@@ -146,6 +147,13 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 pending = [t for t in load_tasks() if t.get("status") == "pending"]
             self.send_json(200, {"tasks": pending})
+            return
+        if path == "/api/muse/pending-count":
+            # Public count only (no task content) — lets Muse's 30s hook
+            # detect new work and keep free hosts (Render) awake.
+            with LOCK:
+                count = sum(1 for t in load_tasks() if t.get("status") == "pending")
+            self.send_json(200, {"pending": count})
             return
         if path == "/health":
             self.send_json(200, {"ok": True, "time": now_iso()})

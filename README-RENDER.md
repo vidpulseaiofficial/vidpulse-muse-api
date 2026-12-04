@@ -25,6 +25,13 @@ Yehi system Render par chalega. Code mein koi change nahi chahiye:
 - Kaam run karke: `POST <Render URL>/api/muse/tasks/<id>/result` `{"status":"done","result":"..."}`
 - Render par Cloudflare trycloudflare wala block nahi hona chahiye, direct API calls chalni chahiye. Deploy ke baad Muse pehle `/health` check karke confirm karega.
 
+## Render ko on rakhna + 30 second polling
+Render free service 15 minute koi request na aane par so jati hai. Is ka hal Muse ki taraf se hai:
+- Muse ka ek halka sa checker har **30 second** mein `GET <Render URL>/api/muse/pending-count` ko ping karega. Ye sirf number batata hai (`{"pending": 1}`), task ka text nahi, is liye key ke baghair safe hai.
+- Har 30 second ki request se Render kabhi 15 minute khali nahi rahegi, to service soegi nahi. Ek hi free service 24/7 on rahe to mahine ke lagbhag 730 ghante bante hain, free limit 750 ghante hai — ek service ke liye theek hai.
+- Jab pending count 0 se zyada hoga, Muse jag kar key ke saath asal task uthayega, kaam karke jawab bhej dega. Matlab naya message zyada se zyada ~30 second mein uth jayega.
+- Deploy ke baad Muse ko sirf do cheezein chahiyein: Render URL, aur Environment mein bani hui `MUSE_API_KEY` (secure link se, chat mein mat bhejna).
+
 ## Local vs Render
 - Local (aap ka computer): sirf aap ke liye, tunnel chahiye, computer band to system band.
 - Render: 24/7 online (free limits ke saath), koi tunnel nahi, Muse direct poll karega. Ye VPS ka free wala version samajh lein.
