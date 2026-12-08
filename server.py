@@ -10,18 +10,34 @@ API (same as VPS spec):
   GET  /api/muse/tasks/pending         -> pending tasks only (Muse poller, Bearer key)
   GET  /api/muse/pending-count         -> {"pending": N} only, public (30s hook + keep-alive)
   POST /api/muse/tasks/<id>/result     {status, result} (Muse poller, Bearer key)
+  POST /api/muse/files                 {filename, content_base64} -> live public URL (Bearer key)
+  GET  /files/<stored-name>            -> the uploaded file (public live link, no sandbox://)
 
 API key: config.json -> {"api_key": "..."}  or env MUSE_API_KEY
 Default test key: test-key-change-me  (change before VPS use)
 """
-import json, os, uuid, threading
+import base64, json, os, re, uuid, threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 BASE = Path(__file__).parent
 TASKS_FILE = BASE / "tasks.json"
+FILES_DIR = BASE / "files_store"
+MAX_FILE_BYTES = 10 * 1024 * 1024          # per file (free tier: 512 MB RAM)
+MAX_STORE_BYTES = 200 * 1024 * 1024        # total; oldest files pruned past this
+FILE_TYPES = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".webp": "image/webp", ".gif": "image/gif", ".avif": "image/avif",
+    ".svg": "image/svg+xml", ".pdf": "application/pdf",
+    ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
+    ".html": "text/html; charset=utf-8", ".json": "application/json",
+    ".csv": "text/csv; charset=utf-8", ".zip": "application/zip",
+    ".mp4": "video/mp4", ".mp3": "audio/mpeg", ".wav": "audio/wav",
+}
+INLINE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg",
+               ".pdf", ".txt", ".md", ".html", ".mp4", ".mp3", ".wav"}
 CONFIG_FILE = BASE / "config.json"
 PORT = int(os.environ.get("PORT", "8000"))
 
@@ -42,6 +58,8 @@ header h1{font-size:17px;margin:0}header span{font-size:12px;opacity:.85}
 .badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:999px;margin-left:6px;vertical-align:middle}
 .pending{background:#fff3cd;border:1px solid #e6c87a}.done{background:#d9f99d;border:1px solid #a3d97a}.failed{background:#fecaca;border:1px solid #f0a3a3}
 .waiting{font-style:italic;opacity:.75}
+.bubble img{max-width:100%;border-radius:10px;display:block;margin:6px 0}
+.bubble a{color:#2563eb;word-break:break-all}
 #bar{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #e3e3de;padding:12px}
 #barInner{max-width:820px;margin:0 auto}#chips{margin-bottom:8px;display:flex;gap:8px;flex-wrap:wrap}
 .chip{border:1px solid #ddd;background:#fafafa;border-radius:999px;padding:6px 12px;cursor:pointer;font-size:13px}
@@ -66,11 +84,15 @@ Request pending ho jayegi. Muse har 1 minute mein poll karke uthayega aur jawab 
 </div></div>
 <script>
 const msgsEl=document.getElementById('msgs');const inputEl=document.getElementById('input');const statusEl=document.getElementById('status');let lastJson='';
-function esc(s){return (s||'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');}
+function esc(s){return (s||'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');}
+function fmtResult(s){return esc(s).replace(/https?:\/\/[^\s&lt;]+/g,function(u){let tail='';while(/[.,;:!?)]$/.test(u)){tail=u.slice(-1)+tail;u=u.slice(0,-1);}
+const clean=u.split('?')[0].toLowerCase();
+if(/\.(png|jpe?g|webp|gif|avif|svg)$/.test(clean))return '<img src="'+u+'" alt="image"><a href="'+u+'" target="_blank" rel="noopener">'+u+'</a>'+tail;
+return '<a href="'+u+'" target="_blank" rel="noopener">'+u+'</a>'+tail;});}
 function fmtTime(iso){try{return new Date(iso).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});}catch(e){return '';}}
 function render(tasks){const j=JSON.stringify(tasks);if(j===lastJson)return;lastJson=j;
 msgsEl.innerHTML=tasks.map(t=>{const badge=t.status==='pending'?'<span class="badge pending">pending - Muse ka wait</span>':t.status==='done'?'<span class="badge done">done</span>':'<span class="badge failed">failed</span>';
-const reply=t.status==='pending'?'<div class="waiting">Muse har 1 minute mein check karta hai... jawab yahi aayega.</div>':'<div>'+esc(t.result||'(no result)')+'</div>';
+const reply=t.status==='pending'?'<div class="waiting">Muse har 1 minute mein check karta hai... jawab yahi aayega.</div>':'<div>'+fmtResult(t.result||'(no result)')+'</div>';
 return '<div class="msg user"><div class="bubble">'+esc(t.instruction)+'<div class="meta">'+t.id+' - '+fmtTime(t.created_at)+' '+badge+'</div></div></div>'
 +'<div class="msg muse"><div class="bubble">'+reply+'<div class="meta">'+(t.completed_at?'Muse - '+fmtTime(t.completed_at):'Muse')+'</div></div></div>';}).join('');
 window.scrollTo(0,document.body.scrollHeight);}
@@ -105,6 +127,19 @@ def save_tasks(tasks):
 
 def now_iso():
     return datetime.now(timezone.utc).astimezone().isoformat()
+
+def prune_files():
+    try:
+        files = sorted((p for p in FILES_DIR.iterdir() if p.is_file()),
+                       key=lambda p: p.stat().st_mtime)
+    except Exception:
+        return
+    total = sum(p.stat().st_size for p in files)
+    for p in files:
+        if total <= MAX_STORE_BYTES:
+            break
+        total -= p.stat().st_size
+        p.unlink(missing_ok=True)
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -158,11 +193,38 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self.send_json(200, {"ok": True, "time": now_iso()})
             return
+        if path.startswith("/files/"):
+            # Public live link for an uploaded file (unguessable stored name).
+            name = unquote(path[len("/files/"):])
+            if not re.fullmatch(r"[a-f0-9]{16}_[A-Za-z0-9._-]+", name):
+                self.send_json(404, {"error": "not found"})
+                return
+            target = FILES_DIR / name
+            if not target.is_file():
+                self.send_json(404, {"error": "file not found (server restart clears files)"})
+                return
+            ext = target.suffix.lower()
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", FILE_TYPES.get(ext, "application/octet-stream"))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if ext in (".html", ".svg"):
+                self.send_header("Content-Security-Policy", "sandbox allow-scripts")
+            if ext not in INLINE_EXTS:
+                self.send_header("Content-Disposition", f'attachment; filename="{name[17:]}"')
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
         path = urlparse(self.path).path
         length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > 14 * 1024 * 1024:  # base64 of a 10 MB file + JSON overhead
+            self.send_json(413, {"error": "file too large (max 10 MB)"})
+            return
         raw = self.rfile.read(length) if length else b"{}"
         try:
             data = json.loads(raw.decode("utf-8") or "{}")
@@ -188,6 +250,43 @@ class Handler(BaseHTTPRequestHandler):
                 tasks.append(task)
                 save_tasks(tasks)
             self.send_json(201, {"task": task})
+            return
+
+        if path == "/api/muse/files":
+            # Muse uploads an image/file, gets back a live public URL on this
+            # same host, so results never carry sandbox:// links.
+            if not self.check_key():
+                self.send_json(401, {"error": "invalid api key"})
+                return
+            filename = os.path.basename((data.get("filename") or "").strip())
+            ext = Path(filename).suffix.lower()
+            if ext not in FILE_TYPES:
+                self.send_json(400, {"error": f"file type not allowed: {ext or '(none)'}"})
+                return
+            try:
+                content = base64.b64decode(data.get("content_base64") or "", validate=True)
+            except Exception:
+                self.send_json(400, {"error": "invalid base64"})
+                return
+            if not content:
+                self.send_json(400, {"error": "empty file"})
+                return
+            if len(content) > MAX_FILE_BYTES:
+                self.send_json(413, {"error": "file too large (max 10 MB)"})
+                return
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "-", filename)[:80].strip("-.") or f"file{ext}"
+            if not safe.lower().endswith(ext):
+                safe += ext
+            stored = f"{uuid.uuid4().hex[:16]}_{safe}"
+            with LOCK:
+                FILES_DIR.mkdir(exist_ok=True)
+                (FILES_DIR / stored).write_bytes(content)
+                prune_files()
+            host = self.headers.get("Host", f"localhost:{PORT}")
+            proto = self.headers.get("X-Forwarded-Proto") or (
+                "http" if host.startswith(("localhost", "127.")) else "https")
+            self.send_json(201, {"url": f"{proto}://{host}/files/{stored}",
+                                 "filename": safe, "bytes": len(content)})
             return
 
         # POST /api/muse/tasks/<id>/result
@@ -221,6 +320,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(404, {"error": "not found"})
 
 if __name__ == "__main__":
+    FILES_DIR.mkdir(exist_ok=True)
     if not TASKS_FILE.exists():
         save_tasks([])
     print(f"Muse Local Test Server running at http://localhost:{PORT}")
