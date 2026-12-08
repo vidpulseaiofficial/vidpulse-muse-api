@@ -10,7 +10,10 @@ API:
   POST /api/tasks                      {instruction} -> create pending task (public)
   GET  /api/tasks                      -> all tasks (public)
   GET  /api/tasks/<id>                 -> one task, poll this for the result (public)
-  GET  /api/muse/pending-count         -> {"pending": N} only, public (30s hook + keep-alive)
+  GET  /api/muse/pending-count         -> {"pending": N} only, public (10s hook + keep-alive)
+  GET  /api/events                     -> live push stream (SSE): tasks snapshot on every change
+  GET  /api/tasks/<id>/events          -> live push stream (SSE) for one task, closes when done
+  POST /api/muse/tasks/<id>/progress   {progress} working update, stays pending (Bearer key)
   GET  /api/muse/tasks/pending         -> pending tasks only (Muse side, Bearer key)
   POST /api/muse/tasks/<id>/result     {status, result} (Muse side, Bearer key)
   POST /api/muse/files                 {filename, content_base64} -> live public URL (Bearer key)
@@ -125,7 +128,7 @@ header{position:sticky;top:0;z-index:10;background:rgba(250,249,245,.92);backdro
 <textarea id="input" rows="1" placeholder="Muse ko message likhein..."></textarea>
 <button id="send" onclick="sendMsg()" title="Send">&#8593;</button>
 </div>
-<div class="hint">Enter = send &middot; Shift+Enter = new line &middot; Jawab aam tor par 30 second ke andar shuru ho jata hai</div>
+<div class="hint">Enter = send &middot; Shift+Enter = new line &middot; Request aam tor par 10 second ke andar uth jati hai, jawab live aa jata hai</div>
 </div></div>
 <script>
 const msgsEl=document.getElementById('msgs'),inputEl=document.getElementById('input'),
@@ -187,6 +190,7 @@ function render(tasks){
       :t.status==='done'?'<span class="badge done">done</span>':'<span class="badge failed">failed</span>';
     const reply=t.status==='pending'
       ?'<div class="typing"><i></i><i></i><i></i></div>'
+        +(t.progress?'<div style="color:#6b675e;font-size:14px">'+esc(t.progress)+'</div>':'')
       :fmtResult(t.result);
     return '<div class="row user"><div class="body">'+esc(t.instruction)
       +'<div class="meta">'+fmtTime(t.created_at)+badge+'</div></div></div>'
@@ -214,7 +218,18 @@ inputEl.addEventListener('keydown',function(e){
 inputEl.addEventListener('input',function(){
   inputEl.style.height='auto';inputEl.style.height=Math.min(inputEl.scrollHeight,140)+'px';
 });
-refresh();setInterval(refresh,3000);
+refresh();
+// Live push: server sends the task list the moment anything changes,
+// so replies appear instantly without polling. Slow poll stays as a fallback.
+try{
+  const es=new EventSource('/api/events');
+  es.addEventListener('tasks',function(e){
+    statusEl.textContent='online - live';dotEl.classList.add('on');
+    render(JSON.parse(e.data).tasks||[]);
+  });
+  es.onerror=function(){statusEl.textContent='reconnecting...';};
+}catch(e){}
+setInterval(refresh,20000);
 </script></body></html>"""
 
 DOCS_HTML = r"""<!DOCTYPE html>
@@ -301,8 +316,10 @@ not a public multi-user API.</p>
 }</code></pre>
 <div class="ok">Results are Markdown-flavoured text: code arrives in fenced code
 blocks, and images/files arrive as live <code>https://.../files/...</code> URLs
-that open in any browser. Pickup is usually within ~30 seconds; the work itself
-takes seconds to minutes depending on the task.</div>
+that open in any browser. Pickup is usually within ~10 seconds; the work itself
+takes seconds to minutes depending on the task. Instead of polling, you can
+also open the live push stream <code>GET /api/tasks/&lt;id&gt;/events</code> and
+the result is sent to you the moment it is ready.</div>
 
 <h3 id="auth">Authentication</h3>
 <p>Two sides, two rules:</p>
@@ -327,8 +344,12 @@ key in client software — the key belongs only on the Muse side.</div>
 <pre><code>pending  --&gt;  done     (result contains the reply)
 pending  --&gt;  failed   (result contains the reason)</code></pre>
 <ul>
-<li>Tasks are picked up in order, one queue, usually within ~30 seconds.</li>
-<li>There is no streaming and no webhook — poll <code>GET /api/tasks/&lt;id&gt;</code>.</li>
+<li>Tasks are picked up in order, one queue, usually within ~10 seconds.</li>
+<li>Two ways to get the result: poll <code>GET /api/tasks/&lt;id&gt;</code>, or open
+the live push stream <code>GET /api/tasks/&lt;id&gt;/events</code> (Server-Sent Events)
+and receive every update instantly, including <code>progress</code> notes while Muse works.
+The stream closes itself after the final <code>done</code>/<code>failed</code> event.</li>
+<li>The reply itself is not token-streamed; it arrives complete in one event.</li>
 <li>Suggested client timeout: 10 minutes for heavy tasks, then stop polling.</li>
 <li>A server restart or redeploy clears all tasks and uploaded files.</li>
 </ul>
@@ -348,11 +369,28 @@ pending  --&gt;  failed   (result contains the reason)</code></pre>
 (or cleared by a restart).</p>
 
 <h4><span class="method get">GET</span><span class="path">/api/tasks</span></h4>
-<p>All tasks, oldest first: <code>{"tasks": [...]}</code>. The chat UI uses this.</p>
+<p>All tasks, oldest first: <code>{"tasks": [...]}</code>.</p>
+
+<h4><span class="method get">GET</span><span class="path">/api/tasks/&lt;id&gt;/events</span></h4>
+<p>Live push stream (Server-Sent Events) for one task. Sends an
+<code>event: task</code> with the full task JSON immediately, again on every
+progress update, and a final event when the task is <code>done</code> or
+<code>failed</code>, then closes. No polling needed.</p>
+<pre><code>const es = new EventSource(BASE + "/api/tasks/" + id + "/events");
+es.addEventListener("task", e =&gt; {
+  const task = JSON.parse(e.data).task;
+  if (task.progress) showProgress(task.progress);
+  if (task.status === "done") { es.close(); showResult(task.result); }
+});</code></pre>
+
+<h4><span class="method get">GET</span><span class="path">/api/events</span></h4>
+<p>Live push stream for the whole task list: an <code>event: tasks</code> with
+<code>{"tasks": [...]}</code> on every change. The chat UI uses this, so replies
+appear the moment they are posted.</p>
 
 <h4><span class="method get">GET</span><span class="path">/api/muse/pending-count</span></h4>
 <p>Public count only, no task content: <code>{"pending": 0}</code>.
-Used by the 30-second checker that also keeps the free host awake.</p>
+Used by the 10-second checker that also keeps the free host awake.</p>
 
 <h4><span class="method get">GET</span><span class="path">/api/muse/tasks/pending</span> 🔒</h4>
 <p>Muse side. Lists pending tasks for the worker. Requires the Bearer key.</p>
@@ -360,6 +398,11 @@ Used by the 30-second checker that also keeps the free host awake.</p>
 <h4><span class="method post">POST</span><span class="path">/api/muse/tasks/&lt;id&gt;/result</span> 🔒</h4>
 <p>Muse side. Body: <code>{"status": "done" | "failed", "result": "..."}</code>.
 Requires the Bearer key.</p>
+
+<h4><span class="method post">POST</span><span class="path">/api/muse/tasks/&lt;id&gt;/progress</span> 🔒</h4>
+<p>Muse side. Body: <code>{"progress": "Kaam shuru kar diya hai..."}</code>.
+The task stays <code>pending</code>; the note is pushed live to anyone listening
+on the events stream. Requires the Bearer key.</p>
 
 <h4><span class="method post">POST</span><span class="path">/api/muse/files</span> 🔒</h4>
 <p>Muse side. Upload an image/file and get a live public URL back.
@@ -465,6 +508,20 @@ OPENAPI = {
             "responses": {"200": {"description": "OK"}, "404": {"description": "Task not found"}}}},
         "/api/muse/pending-count": {"get": {"summary": "Pending task count only",
             "responses": {"200": {"description": "OK"}}}},
+        "/api/events": {"get": {"summary": "Live push stream (SSE) of the whole task list",
+            "responses": {"200": {"description": "text/event-stream, event: tasks on every change"}}}},
+        "/api/tasks/{id}/events": {"get": {"summary": "Live push stream (SSE) for one task, closes when done",
+            "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}],
+            "responses": {"200": {"description": "text/event-stream, event: task on every update"},
+                          "404": {"description": "Task not found"}}}},
+        "/api/muse/tasks/{id}/progress": {"post": {"summary": "Post a progress note, task stays pending (Muse side)",
+            "security": [{"bearerAuth": []}],
+            "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}],
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                "type": "object", "required": ["progress"],
+                "properties": {"progress": {"type": "string"}}}}}},
+            "responses": {"200": {"description": "OK"}, "401": {"description": "Invalid API key"},
+                          "404": {"description": "Task not found"}}}},
         "/api/muse/tasks/pending": {"get": {"summary": "Pending tasks (Muse side)",
             "security": [{"bearerAuth": []}],
             "responses": {"200": {"description": "OK"}, "401": {"description": "Invalid API key"}}}},
@@ -504,6 +561,15 @@ def load_key():
 
 API_KEY = load_key()
 LOCK = threading.Lock()
+# Live push: every task change bumps VERSION and wakes SSE listeners.
+EVENTS = threading.Condition()
+VERSION = 0
+
+def bump():
+    global VERSION
+    with EVENTS:
+        VERSION += 1
+        EVENTS.notify_all()
 
 def load_tasks():
     try:
@@ -551,6 +617,53 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def sse_open(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+
+    def sse_send(self, event, obj):
+        data = json.dumps(obj, ensure_ascii=False)
+        self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode("utf-8"))
+        self.wfile.flush()
+
+    def stream_events(self, task_id=None):
+        # Server-Sent Events: push the current state now, then again on
+        # every change. Heartbeat comment every 20s keeps proxies from
+        # closing the idle connection. Per-task streams close on done/failed.
+        self.sse_open()
+        sent_version = -1
+        try:
+            while True:
+                with EVENTS:
+                    current = VERSION
+                if current != sent_version:
+                    with LOCK:
+                        tasks = load_tasks()
+                    if task_id:
+                        task = next((t for t in tasks if t.get("id") == task_id), None)
+                        if not task:
+                            self.sse_send("task", {"error": "task not found"})
+                            return
+                        self.sse_send("task", {"task": task})
+                        if task.get("status") in ("done", "failed"):
+                            return
+                    else:
+                        self.sse_send("tasks", {"tasks": tasks})
+                    sent_version = current
+                with EVENTS:
+                    if VERSION == sent_version:
+                        EVENTS.wait(timeout=20)
+                    timed_out = VERSION == sent_version
+                if timed_out:
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
     def do_OPTIONS(self):
         self.send_json(200, {"ok": True})
 
@@ -572,6 +685,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/tasks":
             with LOCK:
                 self.send_json(200, {"tasks": load_tasks()})
+            return
+        if path == "/api/events":
+            self.stream_events()
+            return
+        if path.startswith("/api/tasks/") and path.endswith("/events"):
+            task_id = unquote(path[len("/api/tasks/"):-len("/events")])
+            with LOCK:
+                exists = any(t.get("id") == task_id for t in load_tasks())
+            if not exists:
+                self.send_json(404, {"error": "task not found"})
+                return
+            self.stream_events(task_id)
             return
         if path.startswith("/api/tasks/"):
             task_id = unquote(path[len("/api/tasks/"):])
@@ -656,6 +781,7 @@ class Handler(BaseHTTPRequestHandler):
                 tasks = load_tasks()
                 tasks.append(task)
                 save_tasks(tasks)
+            bump()
             self.send_json(201, {"task": task})
             return
 
@@ -696,8 +822,27 @@ class Handler(BaseHTTPRequestHandler):
                                  "filename": safe, "bytes": len(content)})
             return
 
-        # POST /api/muse/tasks/<id>/result
+        # POST /api/muse/tasks/<id>/progress | /result
         parts = path.strip("/").split("/")
+        if len(parts) == 5 and parts[0] == "api" and parts[1] == "muse" and parts[2] == "tasks" and parts[4] == "progress":
+            if not self.check_key():
+                self.send_json(401, {"error": "invalid api key"})
+                return
+            with LOCK:
+                tasks = load_tasks()
+                found = None
+                for t in tasks:
+                    if t.get("id") == parts[3]:
+                        t["progress"] = (data.get("progress") or "")[:500]
+                        found = t
+                        break
+                if not found:
+                    self.send_json(404, {"error": "task not found"})
+                    return
+                save_tasks(tasks)
+            bump()
+            self.send_json(200, {"task": found})
+            return
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "muse" and parts[2] == "tasks" and parts[4] == "result":
             if not self.check_key():
                 self.send_json(401, {"error": "invalid api key"})
@@ -721,6 +866,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(404, {"error": "task not found"})
                     return
                 save_tasks(tasks)
+            bump()
             self.send_json(200, {"task": found})
             return
 
